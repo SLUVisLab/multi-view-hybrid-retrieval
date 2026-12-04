@@ -7,6 +7,7 @@ import math
 import os
 import random
 import subprocess
+import time
 from pathlib import Path
 
 os.environ.setdefault("MKL_THREADING_LAYER", "GNU")
@@ -21,6 +22,7 @@ from datasets.tcam_retrieval import (DevicePrefetcher, TcamGalleryDataset, TcamI
 from engine.retrieval_evaluator import RetrievalEvaluator
 from engine.retrieval_reports import hotel_bootstrap, paired_bootstrap
 from engine.tcam_trainer import TcamTrainer
+from engine.tensorboard_logging import create_summary_writer, require_tensorboard, log_run_configuration, log_evaluation
 from loss.source_retrieval import SourceRetrievalObjective
 from model import MultiImageHybrid, SetRetrievalModel
 
@@ -31,7 +33,8 @@ RUNTIME_KEYS = {"config", "output", "index", "device", "workers", "threads", "lo
                 "checkpoint", "resume", "eval_only", "split", "eval_every", "bootstrap",
                 "nested", "query_batch_size", "gallery_batch_size", "query_chunk_size",
                 "gallery_chunk_size", "embedding_cache", "cache_gallery_on_device",
-                "pretrained", "pretrained_path", "stop_after_epoch"}
+                "pretrained", "pretrained_path", "stop_after_epoch",
+                "tensorboard", "tensorboard_dir", "tensorboard_flush_secs"}
 
 
 def parse_args(argv=None):
@@ -52,7 +55,8 @@ def parse_args(argv=None):
                           ("distractor_hotels", 10000), ("distractor_images_per_hotel", 4),
                           ("query_batch_size", 16), ("gallery_batch_size", 128),
                           ("query_chunk_size", 16), ("gallery_chunk_size", 32768),
-                          ("max_eval_queries", 0), ("log_interval", 20), ("stop_after_epoch", 0)):
+                          ("max_eval_queries", 0), ("log_interval", 20), ("stop_after_epoch", 0),
+                          ("tensorboard_flush_secs", 30)):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=default)
     for name, default in (("lr", 1e-4), ("backbone_lr", 1e-5), ("weight_decay", 0.05),
                           ("grad_clip", 5.0), ("app_fraction", 0.5), ("paired_fraction", 0.5),
@@ -61,7 +65,7 @@ def parse_args(argv=None):
                           ("hybrid_alpha", 0.5)):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default)
     for name, default in (("pretrained", True), ("source_aware", True), ("balanced_views", True),
-                          ("nested", True), ("cache_gallery_on_device", True)):
+                          ("nested", True), ("cache_gallery_on_device", True), ("tensorboard", True)):
         parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction,
                             default=default)
     parser.add_argument("--workers", type=int, default=None)
@@ -75,6 +79,7 @@ def parse_args(argv=None):
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--embedding-cache", help="Optional destination for extraction caches; always refreshed")
+    parser.add_argument("--tensorboard-dir", help="Event directory; defaults to OUTPUT/tensorboard")
     preliminary, _ = parser.parse_known_args(argv)
     if preliminary.config:
         defaults = json.loads(Path(preliminary.config).read_text())
@@ -97,7 +102,7 @@ def parse_args(argv=None):
     for key in ("embedding_dim", "max_query_views", "image_size", "fusion_depth", "fusion_heads",
                 "hotels_per_batch", "positive_gallery_size", "steps_per_epoch", "epochs", "threads",
                 "prefetch_factor", "queue_max_age", "eval_every", "bootstrap", "query_batch_size",
-                "gallery_batch_size", "query_chunk_size", "gallery_chunk_size", "log_interval"):
+                "gallery_batch_size", "query_chunk_size", "gallery_chunk_size", "log_interval", "tensorboard_flush_secs"):
         if getattr(args, key) < 1:
             parser.error(f"{key} must be positive")
     for key in ("spatial_grid", "freeze_epochs", "warmup_steps", "queue_size", "queue_warmup",
@@ -208,7 +213,7 @@ def build_scheduler(optimizer, args):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, multiplier)
 
 
-def evaluate(model, index, args, logger, tag, normalization):
+def evaluate(model, index, args, logger, tag, normalization, summary_writer=None, global_step=0):
     evaluator = RetrievalEvaluator(model, args.device, logger=logger)
     gallery_dataset = TcamGalleryDataset(index, args.split, include_train_distractors=args.distractor_hotels != 0,
                                          image_size=args.image_size,
@@ -270,12 +275,15 @@ def evaluate(model, index, args, logger, tag, normalization):
                             "selection_metric": "multi/hotel_bootstrap/metrics/hotel/max/hybrid/recall@1/estimate"}
     report_path = Path(args.output) / f"{tag}.json"
     write_json(report_path, reports)
+    log_evaluation(summary_writer, reports, step=global_step, split=args.split)
     selection = reports["multi"]["hotel_bootstrap"]["metrics"]["hotel/max/hybrid/recall@1"]["estimate"]
     return compact_report(reports, report_path), selection
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.tensorboard:
+        require_tensorboard()  # Fail before creating a run or loading model weights.
     torch.set_num_threads(args.threads)
     torch.set_float32_matmul_precision("high")
     random.seed(args.seed)
@@ -322,7 +330,15 @@ def main(argv=None):
         protocol_digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:8]
         tag = f"evaluation-{args.split}-{digest}-{protocol_digest}"
         write_json(output / f"{tag}-config.json", provenance)
-        evaluate(model, index, args, logger, tag, normalization)
+        step = checkpoint.get("global_step", checkpoint.get("objective", {}).get("_extra_state", {}).get("step", 0))
+        writer = create_summary_writer(args.tensorboard_dir or output / "tensorboard" / tag,
+                                        enabled=args.tensorboard, flush_secs=args.tensorboard_flush_secs)
+        try:
+            log_run_configuration(writer, provenance, step)
+            evaluate(model, index, args, logger, tag, normalization, writer, step)
+        finally:
+            if writer is not None:
+                writer.close()
         return
     if not args.resume:
         write_json(output / "config.json", provenance)
@@ -343,6 +359,7 @@ def main(argv=None):
     trainer = TcamTrainer(model, objective, optimizer, args.device, logger, output,
                            scheduler=scheduler, freeze_epochs=args.freeze_epochs,
                            grad_clip_norm=args.grad_clip, log_interval=args.log_interval,
+                           num_training_hotels=len(index.train_hotels),
                            checkpoint_metadata={"config": config})
     start_epoch, best_score = (trainer.restore_training_state(checkpoint) if args.resume else (1, float("-inf")))
     if args.resume:
@@ -351,9 +368,26 @@ def main(argv=None):
     final_epoch = min(args.epochs, args.stop_after_epoch) if args.stop_after_epoch else args.epochs
     # Stop after an epoch without altering the original optimizer schedule; resume
     # uses the same total budget. This is also useful for inexpensive resume tests.
-    trainer.fit(train_loader, final_epoch, start_epoch=start_epoch, best_score=best_score,
-                eval_every=args.eval_every,
-                validate_fn=lambda m, epoch: evaluate(m, index, args, logger, f"validation-epoch-{epoch:03d}", normalization))
+    writer = create_summary_writer(args.tensorboard_dir or output / "tensorboard",
+                                    enabled=args.tensorboard,
+                                    purge_step=trainer.global_step + 1 if args.resume else None,
+                                    flush_secs=args.tensorboard_flush_secs)
+    trainer.summary_writer = writer
+    try:
+        log_run_configuration(writer, provenance, trainer.global_step)
+        if writer is not None:
+            logger.info("TensorBoard events: %s", writer.log_dir)
+        def validate(model, epoch):
+            started = time.perf_counter()
+            metrics, score = evaluate(model, index, args, logger, f"validation-epoch-{epoch:03d}",
+                                      normalization, writer, trainer.global_step)
+            trainer.record_validation(score, time.perf_counter() - started)
+            return metrics, score
+        trainer.fit(train_loader, final_epoch, start_epoch=start_epoch, best_score=best_score,
+                    eval_every=args.eval_every, validate_fn=validate)
+    finally:
+        if writer is not None:
+            writer.close()
 
 
 if __name__ == "__main__":

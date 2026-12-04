@@ -6,3 +6,5 @@ timm==1.0.22
 huggingface-hub<1
 einops
 Pillow
+tensorboard==2.20.0
+protobuf>=5.28,<6

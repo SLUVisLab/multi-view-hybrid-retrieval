@@ -227,6 +227,13 @@ class EasyPositiveLoss(nn.Module):
         details = {
             'positive_similarity': positive_similarity.detach(),
             'negative_similarity': selected_negative_similarity.detach(),
+            'hard_negative_similarity': hard_negative_similarity.detach(),
+            # Rank over every permitted positive/negative, not just the mined
+            # semi-hard negative. Resolve ties as argmax over gallery order.
+            'candidate_top1_correct': (valid_query & (
+                (positive_similarity > hard_negative_similarity) |
+                ((positive_similarity == hard_negative_similarity) &
+                 (positive_index < hard_negative_index)))).detach(),
             'positive_index': positive_index.detach(),
             'negative_index': selected_negative_index.detach(),
             'valid_query_mask': valid_query.detach(),

@@ -184,7 +184,7 @@ installed separately, without replacing that environment:
 ssh gpu3-codex
 cd /faculty/astylianou/github/multi-view-hybrid-retrieval
 export MKL_THREADING_LAYER=GNU OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
-export PYTHONPATH=/scratch/astylianou/tcam-model-deps/timm-1.0.22
+export PYTHONPATH=/scratch/astylianou/tcam-model-deps/tensorboard-2.20.0:/scratch/astylianou/tcam-model-deps/timm-1.0.22
 RETRIEVAL_PY=/scratch/astylianou/conda-envs/multi-view-hybrid/bin/python
 ```
 
@@ -193,6 +193,70 @@ PyTorch CUDA build. Pretrained DINOv3 base weights loaded successfully from the
 public timm Hugging Face repository on gpu3. A local backbone file can be passed
 with `--pretrained-path`; the new runner does not silently replace unavailable
 pretrained weights with random initialization.
+
+## TensorBoard
+
+TensorBoard logging is enabled by default. Each training run writes events to
+`OUTPUT/tensorboard`. Use `--tensorboard-dir PATH` to choose a directory,
+`--no-tensorboard` to disable it, or `--tensorboard-flush-secs N` to change the
+30-second background flush interval. Install `requirements-tcam.txt`; on gpu3
+the separate TensorBoard 2.20.0 overlay in the `PYTHONPATH` above supplies the
+dependency without changing the historical environment.
+
+All scalar x-axes are **completed optimizer steps**, including validation.
+Training loss/mining summaries are averaged over `--log-interval` batches
+(20 by default); a partial window is also written at every epoch end. Event
+writes are asynchronous. The logger uses existing loss/mining computations,
+does not run an extra model forward, and emits scalars and configuration text.
+
+| Tag group | Contents |
+| --- | --- |
+| `train/loss` | Total, joint and individual losses; unweighted cross-source/within-source components for each branch |
+| `train_candidates` | Joint and collection-balanced individual candidate Recall@1; app-to-website and website-to-app joint Recall@1 |
+| `train/mining` | Positive/mined-negative/hardest-negative cosine similarity and margins; valid-query and semi-hard fractions; cross-source availability/selection; active memory size |
+| `optimizer` | Backbone/head learning rates actually used by the update, gradient norm before clipping, clipping frequency/threshold, and frozen-backbone flag |
+| `train/data` | Query/gallery view counts, app query-episode fraction and actual app image fraction |
+| `progress` | Epoch, images and episodes processed, unique training hotels seen and hotel coverage fraction |
+| `train/performance`, `resources` | Images/episodes per second, epoch/cumulative training time, CUDA peak allocated/reserved memory, main-process peak host memory |
+| `val` / `test` | Every image/hotel Recall@1/5/10/100, joint/view/hybrid scores, paired-single and nested protocols, hotel-macro bootstrap means/bounds, paired gains over one view, gallery/query population sizes |
+| `val/selection` | Current and best validation hotel-macro hybrid Recall@1 |
+| `run/configuration`, `val/protocol` | Resolved hyperparameters, code/data fingerprints, normalization and gallery/query protocol in the Text tab |
+
+Training candidate Recall@1 ranks **eligible batch and memory candidates**.
+It checks the hardest permitted negative, not just the semi-hard example used
+by the loss. Its changing candidate pool makes it a training diagnostic, not a
+substitute for held-out full-gallery retrieval. Raw retrieval recalls and
+hotel-macro confidence intervals are logged separately. Loss components are
+unweighted; reconstruct the total using the configured within/view weights.
+Throughput includes batch loading and training, and excludes validation.
+Host-memory telemetry covers the main process, not its loader workers.
+
+Resume restores the global optimizer step and coverage counters. It purges
+events **after** the saved checkpoint step, so a crash's uncheckpointed tail
+does not appear as duplicate progress. Validation events at the checkpoint
+step are retained. When resuming a checkpoint made before coverage logging
+existed, those counters start at resume; `progress/coverage_start_step` records
+that boundary. Event files are flushed on epoch completion/checkpointing and
+closed on both normal completion and exceptions. Standalone evaluations write
+to separate `OUTPUT/tensorboard/EVALUATION_TAG` subdirectories by default.
+
+Start TensorBoard on gpu3, using the environment exports above:
+
+```bash
+"$RETRIEVAL_PY" -m tensorboard.main \
+  --logdir /lab/vislab/models/multi-view-hybrid/output \
+  --host 127.0.0.1 --port 6006
+```
+
+From the Mac, forward that port:
+
+```bash
+ssh -N -L 6006:127.0.0.1:6006 gpu3-codex
+```
+
+Open `http://localhost:6006` and select the experiment runs to compare.
+
+## Training and evaluation commands
 
 Launch one selected recipe (this command has not been run as a full experiment):
 
@@ -240,10 +304,12 @@ numbers are not model-quality results.
 
 ## Implementation validation (December 4, 2026)
 
-All 82 unit tests pass in both the preserved timm 0.9.12 environment and the
-DINOv3-capable timm 1.0.22 overlay. This includes legacy-model source-aware
+All 90 unit tests pass in both the preserved timm 0.9.12 environment and the
+DINOv3-capable timm 1.0.22 overlay, with TensorBoard available in both. This includes legacy-model source-aware
 backward, all eight recipes, deterministic augmentation, source masks, queue
-expiry/checkpoint state, fusion invariants, bootstrap grouping, and exact CPU resume.
+expiry/checkpoint state, fusion invariants, bootstrap grouping, exact CPU resume,
+actual TensorBoard event contents, crash-tail purging, coverage restoration,
+candidate-ranking ties, and cross/within-source loss accounting.
 
 The real-data smoke tests loaded public pretrained weights, ran two frozen and
 two unfrozen optimizer updates, and checked finite parameters, image permutation,
@@ -267,6 +333,14 @@ best/last checkpoints, then resumed through epoch two with the optimizer,
 scheduler and memory restored. Standalone checkpoint evaluation also completed
 on validation images. The test split was not evaluated. Exact CPU
 resume and the original behavior are covered by the unit suite.
+
+The TensorBoard GPU smoke run repeated training and resume on real data, with
+loss events at optimizer steps 1–4 and validation events at steps 2 and 4.
+Reading the event files verified finite scalars, restored image/hotel coverage,
+backbone unfreezing, CUDA memory, confidence intervals and paired-view gains.
+Its artifacts are under `tensorboard-cli-smoke/`; the TensorBoard suite logs
+are `/scratch/astylianou/tcam-tensorboard-tests.log` and
+`/scratch/astylianou/tcam-tensorboard-tests-legacy.log`.
 
 Validation JSON files and diagnostic checkpoints are under
 `/scratch/astylianou/tcam-model-validation/` on gpu3; the suite log is

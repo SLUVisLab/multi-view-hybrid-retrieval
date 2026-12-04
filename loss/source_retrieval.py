@@ -130,16 +130,20 @@ class SourceRetrievalObjective(nn.Module):
         def reduce(losses, valid, ids, balance):
             if not self.source_aware:
                 if balance:
-                    return collection_source_mean(losses, valid, ids, sources, batch)
-                return losses[valid].mean() if valid.any() else losses.sum() * 0
+                    result = collection_source_mean(losses, valid, ids, sources, batch)
+                else:
+                    result = losses[valid].mean() if valid.any() else losses.sum() * 0
+                return result, {"unrestricted": result}
             result = losses.sum() * 0
-            for selected, weight in ((has_cross, 1.0), (~has_cross, self.within_weight)):
+            components = {}
+            for name, selected, weight in (("cross", has_cross, 1.0), ("within", ~has_cross, self.within_weight)):
                 mask = valid & selected[ids]
-                result = result + weight * collection_source_mean(losses, mask, ids, sources, batch)
-            return result
+                components[name] = collection_source_mean(losses, mask, ids, sources, batch)
+                result = result + weight * components[name]
+            return result, components
 
-        joint_loss = reduce(joint_losses, joint_info["valid_query_mask"], episode_ids, True)
-        view_loss = reduce(view_losses, view_info["valid_query_mask"], view_episode_ids, self.balanced_views)
+        joint_loss, joint_components = reduce(joint_losses, joint_info["valid_query_mask"], episode_ids, True)
+        view_loss, view_components = reduce(view_losses, view_info["valid_query_mask"], view_episode_ids, self.balanced_views)
         total = joint_loss + self.view_weight * view_loss
         selected_positive = joint_info["positive_index"]
         valid = joint_info["valid_query_mask"]
@@ -150,6 +154,24 @@ class SourceRetrievalObjective(nn.Module):
                  "valid_fraction": valid.float().mean(),
                  "negative_memory_images": len(candidates) - current_count,
                  "semi_hard_fraction": (joint_info["has_semi_hard"] & valid).sum() / valid.sum().clamp_min(1)}
+        for branch, components, info, ids in (("joint", joint_components, joint_info, episode_ids),
+                                               ("view", view_components, view_info, view_episode_ids)):
+            stats.update({f"{branch}_{name}_loss": value.detach() for name, value in components.items()})
+            valid_branch = info["valid_query_mask"]
+            if valid_branch.any():
+                positive = info["positive_similarity"][valid_branch]
+                negative = info["negative_similarity"][valid_branch]
+                stats[f"{branch}_positive_cosine"] = positive.mean()
+                stats[f"{branch}_mined_negative_cosine"] = negative.mean()
+                stats[f"{branch}_mined_margin"] = (positive - negative).mean()
+                stats[f"{branch}_hard_negative_cosine"] = info["hard_negative_similarity"][valid_branch].mean()
+                stats[f"{branch}_hard_margin"] = (positive - info["hard_negative_similarity"][valid_branch]).mean()
+                stats[f"{branch}_candidate_r1"] = collection_source_mean(
+                    info["candidate_top1_correct"].float(), valid_branch, ids, sources, batch)
+        for source, name in ((0, "app_to_web"), (1, "web_to_app")):
+            selected = valid & has_cross & (sources == source)
+            if self.source_aware and selected.any():
+                stats[f"{name}_candidate_r1"] = joint_info["candidate_top1_correct"][selected].float().mean()
         if self.training:
             self.memory.enqueue(gallery, gallery_labels, gallery_sources, gallery_ids, self.step)
             self.step += 1

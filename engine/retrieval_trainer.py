@@ -218,6 +218,10 @@ class RetrievalTrainer:
                     values[f"{prefix}_{key}"] = value
         return total_loss, values
 
+    def _on_train_batch_end(self, values, batch, epoch, batch_index, num_batches,
+                            optimizer_stepped, grad_norm, learning_rates):
+        """Optional telemetry hook; historical training behavior is unchanged."""
+
     def train_epoch(self, dataloader, epoch):
         self.model.train()
         sampler = getattr(dataloader, "batch_sampler", None)
@@ -247,19 +251,25 @@ class RetrievalTrainer:
                 (batch_index + 1) % self.grad_accum_steps == 0
                 or batch_index + 1 == num_batches
             )
+            grad_norm = None
+            learning_rates = [group["lr"] for group in self.optimizer.param_groups]
             if should_step:
                 if self.grad_clip_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
                         self.model.parameters(), self.grad_clip_norm)
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
                 if self.scheduler is not None:
                     self.scheduler.step()
 
+            numbers = {}
             for key, value in values.items():
                 number = float(value) if not torch.is_tensor(value) else float(value.item())
+                numbers[key] = number
                 window[key] = window.get(key, 0.0) + number
             window_batches += 1
+            self._on_train_batch_end(numbers, batch, epoch, batch_index + 1, num_batches,
+                                      should_step, grad_norm, learning_rates)
 
             if ((batch_index + 1) % self.log_interval == 0
                     or batch_index + 1 == num_batches):

@@ -8,6 +8,9 @@ benchmarked and tested independently of the next model variant.
 The next model implementation is available through `tcam_main.py`: DINOv3
 encoding, unordered set fusion, source-aware Easy Positive loss, negative
 memory, and paired evaluation. See [model recipes and usage](docs/tcam_model_design.md).
+TensorBoard logs losses, retrieval recalls, mining diagnostics and resource use
+under each run's `tensorboard/` directory by default; see the guide for viewing
+runs through an SSH tunnel to gpu3.
 
 Train and evaluate multi-view hotel recognition on
 [OpenHotels-Updated](https://huggingface.co/datasets/imagingforgood/OpenHotels-Updated).
