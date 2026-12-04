@@ -25,6 +25,10 @@ def main():
     p.add_argument("--hotels", type=int, default=8)
     p.add_argument("--image-size", type=int, default=224)
     p.add_argument("--steps", type=int, default=2)
+    p.add_argument("--positive-gallery-size", type=int, default=4)
+    p.add_argument("--queue-size", type=int, default=128)
+    p.add_argument("--prefill-queue", action="store_true",
+                   help="Fill memory with repeated real gallery descriptors to stress its full capacity")
     p.add_argument("--output", required=True)
     parsed = p.parse_args()
     args = parse_args(["--architecture", parsed.architecture, "--index", parsed.index,
@@ -38,10 +42,24 @@ def main():
     raw = build_tcam_train_loader(index, hotels_per_batch=args.hotels_per_batch,
                                   steps_per_epoch=args.steps_per_epoch, workers=4,
                                   image_size=args.image_size, augmentation="robust",
+                                  positive_gallery_size=parsed.positive_gallery_size,
                                   single_view_probability=.25, view_dropout=.15, seed=7)
-    loader = DevicePrefetcher(raw, args.device)
     model = make_model(args).to(args.device)
-    objective = SourceRetrievalObjective(queue_size=128, queue_warmup=0).to(args.device)
+    normalization = model.backbone.pretrained_cfg
+    loader = DevicePrefetcher(raw, args.device, mean=normalization["mean"], std=normalization["std"])
+    objective = SourceRetrievalObjective(queue_size=parsed.queue_size, queue_warmup=0).to(args.device)
+    if parsed.prefill_queue and parsed.queue_size:
+        sample = next(iter(loader))
+        mask = sample["gallery_mask"].to(args.device)
+        model.eval()
+        with torch.no_grad(), torch.autocast(device_type=torch.device(args.device).type,
+                                             dtype=torch.bfloat16, enabled=args.device.startswith("cuda")):
+            embeddings = model(sample["gallery_images"][mask][:, None], return_collection=False)["single"]["embeddings"]
+        take = torch.arange(parsed.queue_size, device=args.device) % len(embeddings)
+        objective.memory.enqueue(embeddings[take], sample["gallery_labels"].to(args.device)[mask][take],
+                                  sample["gallery_sources"].to(args.device)[mask][take],
+                                  sample["gallery_ids"].to(args.device)[mask][take], 0)
+        del sample, embeddings, mask, take
     optimizer = build_optimizer(model, args)
     with tempfile.TemporaryDirectory() as tmp:
         trainer = TcamTrainer(model, objective, optimizer, args.device, logging.getLogger("smoke"), tmp,
@@ -71,6 +89,8 @@ def main():
             torch.testing.assert_close(result["mv_collection"]["embeddings"], result["single"]["embeddings"])
         report = {"architecture": args.architecture, "pretrained": True, "image_size": args.image_size,
                   "hotels_per_batch": args.hotels_per_batch, "training_batches": objective.step,
+                  "positive_gallery_size": parsed.positive_gallery_size,
+                  "queue_size": parsed.queue_size, "queue_prefilled": parsed.prefill_queue,
                   "frozen_and_unfrozen_backward": "passed", "permutation_padding_singleton": "passed",
                   "training_seconds": trainer.training_seconds,
                   "peak_allocated_gib": torch.cuda.max_memory_allocated(args.device) / 2**30

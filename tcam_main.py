@@ -80,6 +80,8 @@ def parse_args(argv=None):
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--embedding-cache", help="Optional destination for extraction caches; always refreshed")
     parser.add_argument("--tensorboard-dir", help="Event directory; defaults to OUTPUT/tensorboard")
+    parser.add_argument("--eval-seed", type=int, default=None,
+                        help="Fixed gallery/subsampling/bootstrap seed; defaults to the training seed")
     preliminary, _ = parser.parse_known_args(argv)
     if preliminary.config:
         defaults = json.loads(Path(preliminary.config).read_text())
@@ -88,6 +90,8 @@ def parse_args(argv=None):
             parser.error(f"Unknown configuration keys: {sorted(unknown)}")
         parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
+    if args.eval_seed is None:
+        args.eval_seed = args.seed
     # argparse does not check choices/types of JSON defaults.
     for action in parser._actions:
         value = getattr(args, action.dest, None)
@@ -190,8 +194,10 @@ def validate_checkpoint(payload, config, resume=False):
     saved = payload.get("config", {})
     keys = set(config) - RUNTIME_KEYS if resume else set(MODEL_KEYS) | {"index_sha256", "train_hotels_sha256"}
     for key in sorted(keys):
-        if key not in saved or saved[key] != config[key]:
-            raise ValueError(f"Checkpoint configuration mismatch for {key}: {saved.get(key)!r} != {config[key]!r}")
+        # Older checkpoints used the training seed for evaluation too.
+        value = saved.get(key, saved.get("seed") if key == "eval_seed" else None)
+        if value != config[key] or (key not in saved and key != "eval_seed"):
+            raise ValueError(f"Checkpoint configuration mismatch for {key}: {value!r} != {config[key]!r}")
 
 
 def build_optimizer(model, args):
@@ -218,12 +224,12 @@ def evaluate(model, index, args, logger, tag, normalization, summary_writer=None
     gallery_dataset = TcamGalleryDataset(index, args.split, include_train_distractors=args.distractor_hotels != 0,
                                          image_size=args.image_size,
                                          distractor_hotels=None if args.distractor_hotels == -1 else args.distractor_hotels,
-                                         distractor_images_per_hotel=args.distractor_images_per_hotel, seed=args.seed)
+                                         distractor_images_per_hotel=args.distractor_images_per_hotel, seed=args.eval_seed)
     options = loader_options(args.workers, args.prefetch_factor, torch.device(args.device).type == "cuda")
     def loader(dataset, batch_size, query=False):
         raw = DataLoader(dataset, batch_size=batch_size, shuffle=False,
                          collate_fn=tcam_collate if query else None,
-                         generator=torch.Generator().manual_seed(args.seed), **options)
+                         generator=torch.Generator().manual_seed(args.eval_seed), **options)
         return DevicePrefetcher(raw, args.device, **normalization)
     cache = Path(args.embedding_cache) / tag if args.embedding_cache else None
     gallery = evaluator.extract_gallery(loader(gallery_dataset, args.gallery_batch_size),
@@ -235,7 +241,7 @@ def evaluate(model, index, args, logger, tag, normalization, summary_writer=None
         report = evaluator.evaluate_embeddings(queries["joint_embeddings"], queries["view_embeddings"],
                                                 queries["labels"], gallery["embeddings"], gallery["labels"],
                                                 query_view_mask=queries["view_mask"], **settings)
-        report["hotel_bootstrap"] = hotel_bootstrap(report["per_query"], args.bootstrap, args.seed)
+        report["hotel_bootstrap"] = hotel_bootstrap(report["per_query"], args.bootstrap, args.eval_seed)
         return report
 
     protocols = [("multi", None)] + ([("nested", n) for n in range(1, args.max_query_views + 1)] if args.nested else [])
@@ -248,7 +254,7 @@ def evaluate(model, index, args, logger, tag, normalization, summary_writer=None
             reports[name] = {"skipped": "No eligible collections"}
             continue
         if args.max_eval_queries and len(dataset) > args.max_eval_queries:
-            chosen = np.random.default_rng(args.seed).choice(len(dataset), args.max_eval_queries, replace=False)
+            chosen = np.random.default_rng(args.eval_seed).choice(len(dataset), args.max_eval_queries, replace=False)
             dataset = Subset(dataset, np.sort(chosen).tolist())
         queries = evaluator.extract_queries(loader(dataset, args.query_batch_size, query=True),
                                              cache_path=cache / f"{name}.pt" if cache else None, overwrite_cache=True)
@@ -264,13 +270,13 @@ def evaluate(model, index, args, logger, tag, normalization, summary_writer=None
     if "per_query" in reports.get("nested_1", {}):
         reports["paired_gains_over_one_view"] = {
             str(n): paired_bootstrap(reports["nested_1"]["per_query"], reports[f"nested_{n}"]["per_query"],
-                                      args.bootstrap, args.seed)
+                                      args.bootstrap, args.eval_seed)
             for n in range(2, args.max_query_views + 1)}
     reports["protocol"] = {"split": args.split, "query_source": "TraffickCam", "gallery_source": "website",
                             "distractor_hotels_requested": args.distractor_hotels,
                             "distractor_images_per_hotel": args.distractor_images_per_hotel,
                             "gallery_ids_sha256": hashlib.sha256(index.records["id"][gallery_dataset.rows].tobytes()).hexdigest(),
-                            "max_eval_queries": args.max_eval_queries, "seed": args.seed,
+                            "max_eval_queries": args.max_eval_queries, "seed": args.eval_seed,
                             "nested_population": f"Same selected {args.max_query_views}-image sessions, truncated in fixed random order",
                             "selection_metric": "multi/hotel_bootstrap/metrics/hotel/max/hybrid/recall@1/estimate"}
     report_path = Path(args.output) / f"{tag}.json"

@@ -148,11 +148,15 @@ class SourceRetrievalObjective(nn.Module):
         selected_positive = joint_info["positive_index"]
         valid = joint_info["valid_query_mask"]
         stats = {"total": total.detach(), "joint": joint_loss.detach(), "view": view_loss.detach(),
+                 "positive_candidates_mean": (same_hotel & positive_mask).sum(1).float().mean(),
+                 "cross_positive_candidates_mean": cross_positive.sum(1).float().mean(),
                  "cross_available_fraction": has_cross.float().mean(),
                  "cross_selected_fraction": ((candidate_sources[selected_positive] != sources) & valid).sum()
                                             / valid.sum().clamp_min(1),
                  "valid_fraction": valid.float().mean(),
                  "negative_memory_images": len(candidates) - current_count,
+                 "negative_memory_fill_fraction": (len(candidates) - current_count) / max(1, self.memory.capacity),
+                 "negative_memory_oldest_age": self.step - self.memory.chunks[0][0] if memory is not None else 0,
                  "semi_hard_fraction": (joint_info["has_semi_hard"] & valid).sum() / valid.sum().clamp_min(1)}
         for branch, components, info, ids in (("joint", joint_components, joint_info, episode_ids),
                                                ("view", view_components, view_info, view_episode_ids)):

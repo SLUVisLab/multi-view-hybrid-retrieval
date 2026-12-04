@@ -11,6 +11,8 @@ memory, and paired evaluation. See [model recipes and usage](docs/tcam_model_des
 TensorBoard logs losses, retrieval recalls, mining diagnostics and resource use
 under each run's `tensorboard/` directory by default; see the guide for viewing
 runs through an SSH tunnel to gpu3.
+The [initial batch-composition screen](docs/tcam_tuning.md) queues five matched
+hotel-episode experiments across two GPUs, with fixed validation data and resumable runs.
 
 Train and evaluate multi-view hotel recognition on
 [OpenHotels-Updated](https://huggingface.co/datasets/imagingforgood/OpenHotels-Updated).
