@@ -1,5 +1,10 @@
 # Multi-view hybrid hotel retrieval
 
+The full TraffickCam data loader, hotel-disjoint splits, source balancing, and
+identity-aware OpenHotels integration are documented in
+[docs/tcam_data_pipeline.md](docs/tcam_data_pipeline.md). This data layer can be
+benchmarked and tested independently of the next model variant.
+
 Train and evaluate multi-view hotel recognition on
 [OpenHotels-Updated](https://huggingface.co/datasets/imagingforgood/OpenHotels-Updated).
 This repository extends MV-HFMD, the method introduced in the WACV 2024 paper

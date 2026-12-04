@@ -10,8 +10,28 @@ from .openhotels_retrieval import (
     gallery_collate_fn,
     retrieval_collate_fn,
 )
+from .tcam_retrieval import (
+    DevicePrefetcher,
+    SourceBalancedBatchSampler,
+    TcamGalleryDataset,
+    TcamIndex,
+    TcamQueryDataset,
+    TcamRetrievalDataset,
+    build_tcam_train_loader,
+    loader_options,
+    tcam_collate,
+)
 
 __all__ = [
+    "DevicePrefetcher",
+    "SourceBalancedBatchSampler",
+    "TcamGalleryDataset",
+    "TcamIndex",
+    "TcamQueryDataset",
+    "TcamRetrievalDataset",
+    "build_tcam_train_loader",
+    "loader_options",
+    "tcam_collate",
     "HotelBalancedBatchSampler",
     "HotelsDataset",
     "OpenHotelsDataset",
