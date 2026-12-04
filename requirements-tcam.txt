@@ -8,3 +8,5 @@ einops
 Pillow
 tensorboard==2.20.0
 protobuf>=5.28,<6
+# TensorBoard 2.20's web server imports pkg_resources.
+setuptools==80.9.0
