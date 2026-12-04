@@ -1,0 +1,16 @@
+{
+  "model": "set",
+  "architecture": "vit_small_patch16_dinov3.lvd1689m",
+  "fusion": "attention",
+  "embedding_dim": 512,
+  "image_size": 224,
+  "source_aware": true,
+  "balanced_views": true,
+  "queue_size": 16384,
+  "augmentation": "robust",
+  "single_view_probability": 0.25,
+  "view_dropout": 0.15,
+  "freeze_epochs": 1,
+  "view_loss_weight": 0.5,
+  "within_weight": 0.25
+}

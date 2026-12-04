@@ -6,13 +6,14 @@ No directory scans, per-worker metadata dictionaries, or model assumptions.
 from __future__ import annotations
 
 import json
+import io
 import math
 import os
 import random
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
@@ -136,11 +137,43 @@ the remaining episodes retain access to every eligible training hotel.
 
 
 class ImageReader:
-    def __init__(self, image_size=224, train=True, decoder="pil-draft"):
+    def __init__(self, image_size=224, train=True, decoder="pil-draft", augmentation="basic"):
         if image_size < 1 or decoder not in {"pil", "pil-draft"}:
             raise ValueError("Invalid image size or decoder")
         self.image_size, self.train, self.decoder = image_size, train, decoder
+        if augmentation not in {"basic", "robust"}:
+            raise ValueError("augmentation must be basic or robust")
+        self.augmentation = augmentation
         self.resize_size = round(image_size * 256 / 224)
+
+    @staticmethod
+    def _augment(image, rng):
+        # All operations run after resizing, on small images, with episode-local RNG.
+        if rng.random() < 0.8:
+            image = ImageEnhance.Brightness(image).enhance(float(rng.uniform(0.65, 1.35)))
+            image = ImageEnhance.Contrast(image).enhance(float(rng.uniform(0.8, 1.2)))
+            image = ImageEnhance.Color(image).enhance(float(rng.uniform(0.8, 1.2)))
+        if rng.random() < 0.4:
+            pixels = np.array(image, dtype=np.float32)
+            pixels *= rng.uniform(0.85, 1.15, size=(1, 1, 3))
+            image = Image.fromarray(pixels.clip(0, 255).astype(np.uint8))
+        if rng.random() < 0.2:
+            image = image.filter(ImageFilter.GaussianBlur(float(rng.uniform(0.2, 1.2))))
+        if rng.random() < 0.15:
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=int(rng.integers(45, 91)))
+            buffer.seek(0)
+            with Image.open(buffer) as compressed:
+                image = compressed.convert("RGB")
+        if rng.random() < 0.2:
+            pixels = np.array(image, copy=True)
+            h, w = pixels.shape[:2]
+            rh = max(1, int(h * rng.uniform(0.1, 0.4)))
+            rw = max(1, int(w * rng.uniform(0.1, 0.4)))
+            y, x = int(rng.integers(h - rh + 1)), int(rng.integers(w - rw + 1))
+            pixels[y:y + rh, x:x + rw] = pixels.mean(axis=(0, 1)).astype(np.uint8)
+            image = Image.fromarray(pixels)
+        return image
 
     def __call__(self, path, rng):
         try:
@@ -168,6 +201,8 @@ class ImageReader:
                 image = image.crop((x, y, x + self.image_size, y + self.image_size))
                 if self.train and rng.random() < 0.5:
                     image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                if self.train and self.augmentation == "robust":
+                    image = self._augment(image, rng)
                 return torch.from_numpy(np.array(image, dtype=np.uint8, copy=True)).permute(2, 0, 1)
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"Cannot decode training image {path}: {exc}") from exc
@@ -175,14 +210,18 @@ class ImageReader:
 
 class TcamRetrievalDataset(Dataset):
     def __init__(self, index, max_query_views=4, positive_gallery_size=4,
-                 website_query_views=1, image_size=224, decoder="pil-draft"):
+                 website_query_views=1, image_size=224, decoder="pil-draft",
+                 single_view_probability=0.0, view_dropout=0.0, augmentation="basic"):
         self.index = index if isinstance(index, TcamIndex) else TcamIndex(index)
         self.max_query_views = max_query_views
         self.positive_gallery_size = positive_gallery_size
         self.website_query_views = website_query_views
+        self.single_view_probability, self.view_dropout = single_view_probability, view_dropout
+        if not 0 <= single_view_probability <= 1 or not 0 <= view_dropout < 1:
+            raise ValueError("Invalid singleton/view dropout probability")
         if min(max_query_views, positive_gallery_size, website_query_views) < 1 or website_query_views > max_query_views:
             raise ValueError("Invalid query/gallery view counts")
-        self.reader = ImageReader(image_size, train=True, decoder=decoder)
+        self.reader = ImageReader(image_size, train=True, decoder=decoder, augmentation=augmentation)
         self.num_classes = len(self.index.train_hotels)
 
     def __len__(self):
@@ -206,10 +245,17 @@ class TcamRetrievalDataset(Dataset):
             available = np.arange(start, start + count)
             max_views = min(len(available), self.max_query_views, len(own) + len(other) - 1)
             count = int(rng.integers(2 if max_views >= 2 else 1, max_views + 1))
+            if self.single_view_probability and rng.random() < self.single_view_probability:
+                count = 1
         else:
             available = own
             count = min(self.website_query_views, len(own), len(own) + len(other) - 1)
         query = rng.choice(available, count, replace=False)
+        if self.view_dropout and len(query) > 1:
+            keep = rng.random(len(query)) >= self.view_dropout
+            if not keep.any():
+                keep[int(rng.integers(len(query)))] = True
+            query = query[keep]
         same = own[~np.isin(own, query)]
         query_groups = self.index.records["group"][query]
         different = same[~np.isin(self.index.records["group"][same], query_groups)]
@@ -266,11 +312,13 @@ def tcam_collate(batch):
 class TcamQueryDataset(Dataset):
     """Fixed app queries on unseen hotels, with paired constituent-image mode."""
     def __init__(self, index, split="val", max_views=4, mode="multi", image_size=224,
-                 decoder="pil", collections_per_hotel=1):
-        if split not in {"val", "test"} or mode not in {"multi", "single-paired", "single-all"}:
+                 decoder="pil", collections_per_hotel=1, nested_views=None):
+        if split not in {"val", "test"} or mode not in {"multi", "single-paired", "single-all", "nested"}:
             raise ValueError("Invalid held-out query protocol")
         if max_views < 2 or collections_per_hotel < 1:
             raise ValueError("Grouped evaluation needs >=2 views and >=1 collection")
+        if mode == "nested" and (nested_views is None or not 1 <= nested_views <= max_views):
+            raise ValueError("Nested queries require 1 <= nested_views <= max_views")
         self.index = index if isinstance(index, TcamIndex) else TcamIndex(index)
         self.reader = ImageReader(image_size, False, decoder)
         self.queries = []
@@ -282,11 +330,14 @@ class TcamQueryDataset(Dataset):
             else:
                 lo, hi = self.index.app_group_offsets[hotel:hotel + 2]
                 groups = self.index.app_groups[lo:hi]
-                groups = groups[groups[:, 1] >= 2]
+                groups = groups[groups[:, 1] >= (max_views if mode == "nested" else 2)]
                 selected = []
                 for gi in rng.permutation(len(groups))[:collections_per_hotel]:
                     start, size = groups[gi]
-                    selected.append(np.sort(rng.choice(np.arange(start, start + size), min(size, max_views), replace=False)))
+                    collection = rng.choice(np.arange(start, start + size), min(size, max_views), replace=False)
+                    # Always draw the full collection before truncating, preserving RNG
+                    # and query population across all nested image-count evaluations.
+                    selected.append(collection[:nested_views] if mode == "nested" else np.sort(collection))
                 if mode == "single-paired":
                     selected = [np.array([r]) for group in selected for r in group]
             self.queries.extend(selected)
@@ -308,15 +359,28 @@ class TcamQueryDataset(Dataset):
 
 class TcamGalleryDataset(Dataset):
     def __init__(self, index, split="val", include_train_distractors=False,
-                 image_size=224, decoder="pil"):
+                 image_size=224, decoder="pil", distractor_hotels=None,
+                 distractor_images_per_hotel=0, seed=0):
         if split not in {"val", "test"}:
             raise ValueError("Gallery split must be val or test")
         self.index = index if isinstance(index, TcamIndex) else TcamIndex(index)
         selected = self.index.splits == SPLITS[split]
-        if include_train_distractors:
-            selected |= self.index.splits == TRAIN
         # Row indices are numeric and mmap-backed metadata remains shared.
         self.rows = np.flatnonzero(selected[self.index.records["hotel"]] & (self.index.records["source"] == WEB))
+        if distractor_hotels is not None and distractor_hotels < 0 or distractor_images_per_hotel < 0:
+            raise ValueError("Distractor counts must be non-negative (None means all hotels)")
+        if include_train_distractors:
+            rng = np.random.default_rng(seed)
+            hotels = np.flatnonzero((self.index.splits == TRAIN) & (self.index.counts[:, WEB] > 0))
+            if distractor_hotels is not None and distractor_hotels < len(hotels):
+                hotels = np.sort(rng.choice(hotels, distractor_hotels, replace=False))
+            rows = [self.rows]
+            for hotel in hotels:
+                available = self.index.source_rows(hotel, WEB)
+                if distractor_images_per_hotel and len(available) > distractor_images_per_hotel:
+                    available = rng.choice(available, distractor_images_per_hotel, replace=False)
+                rows.append(available)
+            self.rows = np.sort(np.concatenate(rows))
         self.reader = ImageReader(image_size, False, decoder)
 
     def __len__(self):
@@ -356,6 +420,7 @@ def build_tcam_train_loader(index, hotels_per_batch=48, steps_per_epoch=0,
     sampler = SourceBalancedBatchSampler(dataset.index, hotels_per_batch, steps_per_epoch,
                                          app_fraction, paired_fraction, seed, rank, world_size)
     return DataLoader(dataset, batch_sampler=sampler, collate_fn=tcam_collate,
+                      generator=torch.Generator().manual_seed(seed),
                       **loader_options(workers, prefetch_factor, pin_memory))
 
 

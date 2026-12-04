@@ -593,6 +593,7 @@ class RetrievalEvaluator:
         compute_image_metrics: bool = True,
         compute_hotel_metrics: bool = True,
         cache_gallery_on_device: bool = True,
+        return_per_query: bool = False,
     ) -> Dict[str, Any]:
         """Evaluate joint, late-interaction, and hybrid hotel retrieval.
 
@@ -702,6 +703,11 @@ class RetrievalEvaluator:
             "joint": num_queries,
             "single_views": int(query_view_mask.sum()) if query_views is not None else 0,
         }
+        query_hits = {}
+
+        def record_hits(key, values):
+            if return_per_query:
+                query_hits.setdefault(key, []).extend(values.detach().float().cpu().tolist())
 
         for query_start in range(0, num_queries, query_chunk_size):
             query_end = min(query_start + query_chunk_size, num_queries)
@@ -747,24 +753,26 @@ class RetrievalEvaluator:
                     predicted_labels = device_hotel_labels[predictions]
                     for k in ks:
                         effective_k = min(k, max_hotel_k)
-                        hotel_counts[aggregation_name][mode][k] += int(
-                            (predicted_labels[:, :effective_k] == labels[:, None]).any(1).sum()
-                        )
+                        hits = (predicted_labels[:, :effective_k] == labels[:, None]).any(1)
+                        hotel_counts[aggregation_name][mode][k] += int(hits.sum())
+                        record_hits(f"hotel/{aggregation_name}/{mode}/recall@{k}", hits)
 
             if compute_image_metrics:
                 predicted_image_labels = device_gallery_labels[image_indices]
                 for k in ks:
                     effective_k = min(k, image_k)
-                    image_counts["joint"][k] += int(
-                        (predicted_image_labels[:chunk_size, :effective_k] ==
-                         labels[:, None]).any(1).sum()
-                    )
+                    hits = (predicted_image_labels[:chunk_size, :effective_k] == labels[:, None]).any(1)
+                    image_counts["joint"][k] += int(hits.sum())
+                    record_hits(f"image/joint/recall@{k}", hits)
                     if query_views is not None:
                         view_labels = labels[view_query_indices]
-                        image_counts["single_views"][k] += int(
-                            (predicted_image_labels[chunk_size:, :effective_k] ==
-                             view_labels[:, None]).any(1).sum()
-                        )
+                        hits = (predicted_image_labels[chunk_size:, :effective_k] == view_labels[:, None]).any(1)
+                        image_counts["single_views"][k] += int(hits.sum())
+                        if return_per_query:
+                            totals = torch.zeros(chunk_size, device=self.device).index_add_(
+                                0, view_query_indices, hits.float())
+                            counts = torch.bincount(view_query_indices, minlength=chunk_size)
+                            record_hits(f"image/single_views/recall@{k}", totals / counts.clamp_min(1))
             self._log("Retrieval query %d/%d (%.1f%%)", query_end, num_queries,
                       100 * query_end / num_queries)
 
@@ -782,6 +790,8 @@ class RetrievalEvaluator:
             }
         if compute_image_metrics:
             result["image"] = self._format_recalls(image_counts, image_denominators)
+        if return_per_query:
+            result["per_query"] = {"labels": query_labels.tolist(), "hits": query_hits}
         return result
 
     def evaluate(self, gallery_loader: Iterable, query_loader: Iterable, *,

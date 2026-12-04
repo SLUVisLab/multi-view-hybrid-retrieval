@@ -5,6 +5,10 @@ identity-aware OpenHotels integration are documented in
 [docs/tcam_data_pipeline.md](docs/tcam_data_pipeline.md). This data layer can be
 benchmarked and tested independently of the next model variant.
 
+The next model implementation is available through `tcam_main.py`: DINOv3
+encoding, unordered set fusion, source-aware Easy Positive loss, negative
+memory, and paired evaluation. See [model recipes and usage](docs/tcam_model_design.md).
+
 Train and evaluate multi-view hotel recognition on
 [OpenHotels-Updated](https://huggingface.co/datasets/imagingforgood/OpenHotels-Updated).
 This repository extends MV-HFMD, the method introduced in the WACV 2024 paper
